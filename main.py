@@ -19,15 +19,55 @@ _request_log = defaultdict(deque)
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+# In-memory cache of items to avoid repeated JSON loads
+ITEMS = []
+
+
+# ---------- Init & storage ----------
+
+def init_items():
+    global ITEMS
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                ITEMS = json.load(f)
+        except Exception:
+            ITEMS = []
+    else:
+        ITEMS = []
+
+
+init_items()
+
+
+def load_items():
+    # Always returns the in-memory list
+    return ITEMS
+
+
+def save_items():
+    # Persist the in-memory list to disk
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(ITEMS, f, ensure_ascii=False, indent=2)
+
+
+def build_table_and_status():
+    items = load_items()
+    table = []
+    for i, item in enumerate(items, start=1):
+        table.append([i, item["kind"], item["name"], "Click row to download"])
+    status = f"Total entries: {len(items)}"
+    return table, status
+
 
 # ---------- Rate limiting per IP ----------
 
-def check_rate_limit(request=None):
+def check_rate_limit(request=None, heavy=True):
     """
-    Enforce 5 requests per second per IP.
+    Enforce 5 requests per second per IP for 'heavy' actions.
     If 'request' is None (older Gradio / no injection), do nothing.
     """
-    if request is None:
+    if request is None or not heavy:
         return
 
     client = getattr(request, "client", None)
@@ -46,32 +86,6 @@ def check_rate_limit(request=None):
     history.append(now)
 
 
-# ---------- Shared storage ----------
-
-def load_items():
-    if not os.path.exists(DATA_FILE):
-        return []
-    try:
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return []
-
-
-def save_items(items):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(items, f, ensure_ascii=False, indent=2)
-
-
-def build_table_and_status():
-    items = load_items()
-    table = []
-    for i, item in enumerate(items, start=1):
-        table.append([i, item["kind"], item["name"], "Click row to download"])
-    status = f"Total entries: {len(items)}"
-    return table, status
-
-
 # ---------- Actions ----------
 
 def initial_load(request=None):
@@ -80,19 +94,20 @@ def initial_load(request=None):
     return table, status
 
 
-def manual_refresh(request=None):
+def manual_refresh(current_table, current_status, request=None):
+    # Explicit refresh, always rebuild
     check_rate_limit(request)
     table, status = build_table_and_status()
     return table, status
 
 
-def add_files(new_files, request=None):
+def add_files(new_files, current_table, current_status, request=None):
     check_rate_limit(request)
     items = load_items()
 
+    # No new files: do nothing, keep current UI, avoid rebuild
     if not new_files:
-        table, status = build_table_and_status()
-        return table, status
+        return current_table, current_status
 
     if not isinstance(new_files, list):
         new_files = [new_files]
@@ -111,7 +126,12 @@ def add_files(new_files, request=None):
             stored_path = os.path.join(UPLOAD_DIR, f"{base}_{counter}{ext}")
             counter += 1
 
-        shutil.copy(f.name, stored_path)
+        # Move instead of copy to avoid extra write
+        try:
+            shutil.move(f.name, stored_path)
+        except Exception:
+            # Fallback to copy if move fails for some reason
+            shutil.copy(f.name, stored_path)
 
         items.append({
             "kind": "file",
@@ -120,7 +140,7 @@ def add_files(new_files, request=None):
             "content": None,
         })
 
-    save_items(items)
+    save_items()
     table, base_status = build_table_and_status()
 
     if hasattr(gr, "Info"):
@@ -129,14 +149,14 @@ def add_files(new_files, request=None):
     return table, f"Files saved permanently. {base_status}"
 
 
-def add_text(message, request=None):
+def add_text(message, current_table, current_status, request=None):
     check_rate_limit(request)
     items = load_items()
     msg = (message or "").strip()
 
+    # Empty text: do nothing, keep current UI, avoid rebuild
     if not msg:
-        table, base_status = build_table_and_status()
-        return table, f"Empty text not added. {base_status}"
+        return current_table, current_status
 
     first_line = msg.splitlines()[0]
     preview = first_line[:30]
@@ -150,7 +170,7 @@ def add_text(message, request=None):
         "content": msg,
     })
 
-    save_items(items)
+    save_items()
     table, base_status = build_table_and_status()
 
     if hasattr(gr, "Info"):
@@ -164,7 +184,8 @@ def download_from_row(evt: gr.SelectData, request=None):
     Triggered when user clicks a cell in the table.
     Uses the clicked row index to decide what to download.
     """
-    check_rate_limit(request)
+    # Treat downloads as light: don't spam the limiter
+    check_rate_limit(request, heavy=False)
 
     row_index = evt.index[0]  # zero based
     items = load_items()
@@ -184,7 +205,7 @@ def download_from_row(evt: gr.SelectData, request=None):
     return tmp_path
 
 
-def delete_single(row_number, password, request=None):
+def delete_single(row_number, password, current_table, current_status, request=None):
     check_rate_limit(request)
     items = load_items()
 
@@ -210,30 +231,30 @@ def delete_single(row_number, password, request=None):
         except Exception:
             pass
 
-    save_items(items)
+    save_items()
     table, base_status = build_table_and_status()
     return table, f"Removed {item['name']}. {base_status}"
 
 
-def delete_all(password, request=None):
+def delete_all(password, current_table, current_status, request=None):
     check_rate_limit(request)
+    items = load_items()
 
     if password != DELETE_PASSWORD:
         table, base_status = build_table_and_status()
         return table, f"Incorrect password. Nothing removed. {base_status}"
 
-    items = load_items()
-
     # Remove files on disk
-    for item in items:
+    for item in list(items):
         if item["kind"] == "file" and item["path"] and os.path.exists(item["path"]):
             try:
                 os.remove(item["path"])
             except Exception:
                 pass
 
-    # Clear JSON
-    save_items([])
+    # Clear the in-memory list
+    items.clear()
+    save_items()
 
     # Clear uploads directory
     for name in os.listdir(UPLOAD_DIR):
@@ -261,7 +282,7 @@ with gr.Blocks(title="LAN File Share") as demo:
         headers=["#", "Type", "Name", "Action"],
         datatype=["number", "str", "str", "str"],
         row_count=(0, "dynamic"),
-        column_count=4,
+        col_count=4,
         interactive=False,
     )
 
@@ -301,21 +322,21 @@ with gr.Blocks(title="LAN File Share") as demo:
     # Manual refresh (for other clients to sync with latest)
     refresh_btn.click(
         fn=manual_refresh,
-        inputs=None,
+        inputs=[entries_table, status],
         outputs=[entries_table, status],
     )
 
     # Add files
     upload.upload(
         fn=add_files,
-        inputs=[upload],
+        inputs=[upload, entries_table, status],
         outputs=[entries_table, status],
     )
 
     # Add text
     add_text_btn.click(
         fn=add_text,
-        inputs=[text_message],
+        inputs=[text_message, entries_table, status],
         outputs=[entries_table, status],
     )
 
@@ -329,14 +350,14 @@ with gr.Blocks(title="LAN File Share") as demo:
     # Remove single entry
     delete_one_btn.click(
         fn=delete_single,
-        inputs=[row_number, delete_password],
+        inputs=[row_number, delete_password, entries_table, status],
         outputs=[entries_table, status],
     )
 
     # Remove all entries
     delete_all_btn.click(
         fn=delete_all,
-        inputs=[delete_password],
+        inputs=[delete_password, entries_table, status],
         outputs=[entries_table, status],
     )
 
